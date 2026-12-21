@@ -3,7 +3,14 @@
 import math
 import warnings
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
+
+from science_catalogs.spatial import (
+    NamedFieldFilterConfig,
+    NamedFieldRegistry,
+    parse_spatial_filter,
+)
 
 ALLOWED_INPUT_TYPES = {"flux", "flux_dered", "mag", "mag_dered"}
 AB_ZERO_POINTS = {"jy": 8.9, "mjy": 16.4, "ujy": 23.9, "njy": 31.4}
@@ -26,6 +33,7 @@ _TOP_LEVEL_KEYS = {
     "invalid_handling",
 }
 _INPUT_KEYS = {
+    "spatial_filter",
     "catalog_path",
     "catalog_pattern",
     "files_per_partition",
@@ -241,6 +249,9 @@ def validate_catalog_config(cfg: dict[str, Any]) -> None:
 
     input_cfg = _mapping(cfg.get("input"), "input")
     _reject_unknown(input_cfg, _INPUT_KEYS, "input")
+    spatial_config = parse_spatial_filter(input_cfg.get("spatial_filter"))
+    if isinstance(spatial_config, NamedFieldFilterConfig):
+        NamedFieldRegistry(spatial_config.registry_path).resolve(spatial_config.name)
     filt = _mapping(input_cfg.get("filter"), "input.filter")
     _reject_unknown(filt, {"enabled", "column", "value", "drop_column_after_filter"}, "input.filter")
     initial_cut = _mapping(input_cfg.get("initial_cut"), "input.initial_cut")
@@ -404,9 +415,17 @@ def validate_catalog_config(cfg: dict[str, Any]) -> None:
         )
 
 
-def normalize_catalog_config(config: dict[str, Any], *, warn_deprecated: bool = True) -> dict[str, Any]:
+def normalize_catalog_config(
+    config: dict[str, Any], *, warn_deprecated: bool = True, config_dir: Path | None = None
+) -> dict[str, Any]:
     """Return a validated canonical config while preserving supported legacy features."""
     cfg = deepcopy(config)
+    input_cfg = cfg.get("input") if isinstance(cfg, dict) else None
+    spatial = input_cfg.get("spatial_filter") if isinstance(input_cfg, dict) else None
+    if config_dir is not None and isinstance(spatial, dict):
+        registry_path = spatial.get("registry_path")
+        if isinstance(registry_path, str) and registry_path.strip():
+            spatial["registry_path"] = str((config_dir / Path(registry_path).expanduser()).resolve())
     validate_catalog_config(cfg)
 
     for section in ("input", "output", "execution", "dust", "collection", "metadata", "cluster"):

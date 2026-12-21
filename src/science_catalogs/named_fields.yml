@@ -1,0 +1,51 @@
+# Field definitions from the supplied sky-field table.
+"DDF ELAIS S1":
+  ra: 9.50
+  dec: -44.00
+  radius: 2.15
+  unit: degree
+"DDF XMM LSS":
+  ra: 35.60
+  dec: -4.80
+  radius: 2.15
+  unit: degree
+"DDF ECDFS":
+  ra: 53.00
+  dec: -28.10
+  radius: 2.15
+  unit: degree
+"DDF EDFS a":
+  ra: 59.20
+  dec: -49.20
+  radius: 2.15
+  unit: degree
+"DDF EDFS b":
+  ra: 63.20
+  dec: -47.80
+  radius: 2.15
+  unit: degree
+"DDF COSMOS":
+  ra: 150.10
+  dec: 2.10
+  radius: 2.15
+  unit: degree
+"M49 Field":
+  ra: 186.30
+  dec: 6.90
+  radius: 2.15
+  unit: degree
+"Trifid-Lagoon":
+  ra: 271.70
+  dec: -23.90
+  radius: 2.15
+  unit: degree
+"Abell 2744":
+  ra: 5.50
+  dec: -49.00
+  radius: 2.15
+  unit: degree
+"New Horizons":
+  ra: 289.40
+  dec: -20.20
+  radius: 2.15
+  unit: degree

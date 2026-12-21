@@ -3,6 +3,8 @@
 import warnings
 from pathlib import Path
 
+import pytest
+
 from science_catalogs.catalog import CatalogBuildPlan, CatalogBuildSpec, build_catalog
 
 
@@ -44,13 +46,16 @@ class _Prepared:
         self.input_files = ["input.parquet"]
         self.ddf = type("FakeDdf", (), {"npartitions": 1})()
 
+    def close(self):
+        self.closed = True
+
 
 def _patch_runtime(monkeypatch):
     """Patch the runtime pieces that would start a real Dask cluster."""
     monkeypatch.setattr("science_catalogs.catalog.get_executor", lambda cfg: _FakeCluster())
     monkeypatch.setattr("science_catalogs.catalog.Client", _FakeClient)
     monkeypatch.setattr(
-        "science_catalogs.catalog._preflight_input_source",
+        "science_catalogs.catalog._resolve_input_source",
         lambda cfg: {"source": "files", "input_files": ["input.parquet"]},
     )
 
@@ -73,7 +78,7 @@ def test_build_catalog_writes_parquet(monkeypatch):
 
     _patch_single_plan(monkeypatch)
 
-    def fake_prepare_catalog(path, config=None, client=None, input_source=None):
+    def fake_prepare_catalog(path, config=None, client=None, input_source=None, working_dir=None):
         calls["prepare_client"] = client
         return prepared
 
@@ -103,7 +108,7 @@ def test_build_catalog_defaults_to_cwd_data(monkeypatch, tmp_path):
 
     _patch_single_plan(monkeypatch)
 
-    def fake_prepare_catalog(path, config=None, client=None, input_source=None):
+    def fake_prepare_catalog(path, config=None, client=None, input_source=None, working_dir=None):
         captured["prepare_client"] = client
         return prepared
 
@@ -144,7 +149,7 @@ def test_build_catalog_accepts_configured_output_destination(monkeypatch):
     _patch_single_plan(monkeypatch, {"execution": {}, "output": {"base_path": "/configured/out"}})
     monkeypatch.setattr(
         "science_catalogs.catalog.prepare_catalog",
-        lambda path, config=None, client=None, input_source=None: prepared,
+        lambda *args, **kwargs: prepared,
     )
     monkeypatch.setattr(
         "science_catalogs.catalog.write_catalog",
@@ -165,7 +170,7 @@ def test_build_catalog_writes_hats(monkeypatch):
 
     _patch_single_plan(monkeypatch)
 
-    def fake_prepare_catalog(path, config=None, client=None, input_source=None):
+    def fake_prepare_catalog(path, config=None, client=None, input_source=None, working_dir=None):
         calls["prepare_client"] = client
         return prepared
 
@@ -194,7 +199,7 @@ def test_build_catalog_suppresses_only_dask_large_graph_warning(monkeypatch):
     _patch_single_plan(monkeypatch)
     monkeypatch.setattr(
         "science_catalogs.catalog.prepare_catalog",
-        lambda path, config=None, client=None, input_source=None: prepared,
+        lambda *args, **kwargs: prepared,
     )
 
     def fake_write_catalog(prepared, output_dir, client=None, output_format=None):
@@ -231,7 +236,7 @@ def test_build_catalog_processes_batch_sequentially_on_one_cluster(monkeypatch):
     monkeypatch.setattr("science_catalogs.catalog.load_build_plan", lambda path: plan)
     calls = []
 
-    def fake_prepare(path, config=None, client=None, input_source=None):
+    def fake_prepare(path, config=None, client=None, input_source=None, working_dir=None):
         prepared = _Prepared()
         prepared.catalog_name = config["input"]["catalog_path"]
         calls.append(("prepare", prepared.catalog_name, client))
@@ -257,3 +262,28 @@ def test_build_catalog_processes_batch_sequentially_on_one_cluster(monkeypatch):
         ("write", "second"),
     ]
     assert len({id(client) for _, _, client in calls}) == 1
+
+
+def test_build_catalog_cleans_up_after_cluster_closes_on_write_failure(monkeypatch):
+    """Keep the intermediate available until the failed cluster has shut down."""
+    _patch_runtime(monkeypatch)
+    _patch_single_plan(monkeypatch)
+    cluster = _FakeCluster()
+    prepared = _Prepared()
+
+    def close_prepared():
+        assert cluster.closed
+        prepared.closed = True
+
+    def fail_write(*args, **kwargs):
+        assert not getattr(cluster, "closed", False)
+        raise RuntimeError("write failed")
+
+    prepared.close = close_prepared
+    monkeypatch.setattr("science_catalogs.catalog.get_executor", lambda cfg: cluster)
+    monkeypatch.setattr("science_catalogs.catalog.prepare_catalog", lambda *args, **kwargs: prepared)
+    monkeypatch.setattr("science_catalogs.catalog.write_catalog", fail_write)
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        build_catalog("config.yml", output_dir="/tmp/out")
+    assert prepared.closed

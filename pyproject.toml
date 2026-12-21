@@ -72,6 +72,9 @@ Issues = "https://github.com/linea-it/science_catalogs/issues"
 [tool.setuptools]
 package-dir = {"" = "src"}
 
+[tool.setuptools.package-data]
+science_catalogs = ["named_fields.yml"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

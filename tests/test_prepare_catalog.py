@@ -122,10 +122,15 @@ def test_prepare_catalog_disables_legacy_photometry_transforms_by_default(monkey
             },
             "output": {},
         },
+        working_dir=tmp_path,
     )
+    try:
+        result = prepared.ddf.compute()
+    finally:
+        prepared.close()
 
     assert captured["flags"] == (False, False)
-    assert prepared.ddf.compute().to_dict("records") == [{"ra": 10.0, "dec": -20.0}]
+    assert result.to_dict("records") == [{"ra": 10.0, "dec": -20.0}]
 
 
 def test_preflight_batches_files_and_reads_parquet_footer_counts(tmp_path):
@@ -217,192 +222,33 @@ def test_preflight_does_not_use_source_counts_when_filter_removes_rows(tmp_path,
     assert source["partition_row_counts"] is None
 
 
-def test_prepare_catalog_keeps_file_mode_behavior(monkeypatch, tmp_path):
-    """Prepare file-glob inputs through the existing per-file path."""
+def test_prepare_catalog_converts_multiple_files(tmp_path):
+    """Convert all discovered files and keep their intermediate available until close."""
     first = tmp_path / "part1.csv"
     second = tmp_path / "part2.csv"
-    first.write_text("", encoding="utf-8")
-    second.write_text("", encoding="utf-8")
-
-    cfg = _base_cfg()
-    cfg["input"].update(
-        {
+    first.write_text("id,ra,dec\n1,10.0,-20.0\n", encoding="utf-8")
+    second.write_text("id,ra,dec\n2,11.0,-21.0\n", encoding="utf-8")
+    config = {
+        "input": {
             "catalog_path": str(tmp_path),
             "catalog_pattern": "*.csv",
-        }
-    )
-
-    seen = []
-
-    monkeypatch.setattr("science_catalogs.catalog.configure_dustmaps_path", lambda dust, client=None: None)
-    monkeypatch.setattr(
-        "science_catalogs.catalog.decide_suffix_and_flags",
-        lambda *args, **kwargs: ("_demo", False, False, False),
-    )
-    monkeypatch.setattr("science_catalogs.catalog.reorder_and_rechunk", lambda ddf, output_cfg, **kwargs: ddf)
-    monkeypatch.setattr(
-        "science_catalogs.catalog._build_file_processed_meta",
-        lambda *args, **kwargs: pd.DataFrame(
-            {
-                "ra": pd.Series(dtype="float64"),
-                "dec": pd.Series(dtype="float64"),
-                "mag_g": pd.Series(dtype="float64"),
-                "magerr_g": pd.Series(dtype="float64"),
-            }
-        ),
-    )
-
-    def fake_process_files_df(
-        paths,
-        cfg_path,
-        will_mag,
-        will_dered_flux,
-        will_dered_mag,
-        output_columns=None,
-        output_dtypes=None,
-    ):
-        seen.extend(Path(path).name for path in paths)
-        df = pd.DataFrame(
-            {
-                "ra": [1.0] * len(paths),
-                "dec": [2.0] * len(paths),
-                "mag_g": [22.5] * len(paths),
-                "magerr_g": [0.1] * len(paths),
-            }
-        )
-        if output_columns is not None:
-            df = df.loc[:, list(output_columns)]
-        if output_dtypes is not None:
-            df = df.astype(output_dtypes)
-        return df
-
-    monkeypatch.setattr("science_catalogs.catalog.process_files_df", fake_process_files_df)
-
-    prepared = prepare_catalog("unused.yml", config=cfg)
-    result = prepared.ddf.compute()
-
-    assert set(prepared.input_files) == {str(first), str(second)}
-    assert {"part1.csv", "part2.csv"}.issubset(set(seen))
-    assert list(result.columns) == ["ra", "dec", "mag_g", "magerr_g"]
-    assert len(result) == 2
-
-
-def test_prepare_catalog_aligns_file_partition_columns_to_meta(monkeypatch, tmp_path):
-    """Normalize file-input partition column order before Dask validates metadata."""
-    first = tmp_path / "part1.parq"
-    second = tmp_path / "part2.parq"
-    first.write_text("", encoding="utf-8")
-    second.write_text("", encoding="utf-8")
-
-    cfg = {
-        "input": {
-            "catalog_path": str(tmp_path),
-            "catalog_pattern": "*.parq",
-            "ra_col": "ra",
-            "dec_col": "dec",
-            "selected_bands": [],
-        },
-        "output": {},
-    }
-
-    monkeypatch.setattr("science_catalogs.catalog.configure_dustmaps_path", lambda dust, client=None: None)
-    monkeypatch.setattr(
-        "science_catalogs.catalog.decide_suffix_and_flags",
-        lambda *args, **kwargs: ("_demo", False, False, False),
-    )
-    monkeypatch.setattr("science_catalogs.catalog.reorder_and_rechunk", lambda ddf, output_cfg, **kwargs: ddf)
-    monkeypatch.setattr(
-        "science_catalogs.catalog._build_file_processed_meta",
-        lambda *args, **kwargs: pd.DataFrame(
-            {
-                "ra": pd.Series(dtype="float64"),
-                "dec": pd.Series(dtype="float64"),
-                "tract": pd.Series(dtype="int64"),
-                "patch": pd.Series(dtype="int64"),
-            }
-        ),
-    )
-
-    def fake_process_files_df(
-        paths,
-        cfg_path,
-        will_mag,
-        will_dered_flux,
-        will_dered_mag,
-        output_columns=None,
-        output_dtypes=None,
-    ):
-        df = pd.DataFrame(
-            {
-                "tract": [1] * len(paths),
-                "patch": [2] * len(paths),
-                "ra": [10.0] * len(paths),
-                "dec": [-20.0] * len(paths),
-            }
-        )
-        if output_columns is not None:
-            df = df.loc[:, list(output_columns)]
-        if output_dtypes is not None:
-            df = df.astype(output_dtypes)
-        return df
-
-    monkeypatch.setattr("science_catalogs.catalog.process_files_df", fake_process_files_df)
-
-    prepared = prepare_catalog("unused.yml", config=cfg)
-    result = prepared.ddf.compute()
-
-    assert list(result.columns) == ["ra", "dec", "tract", "patch"]
-    assert len(result) == 2
-
-
-def test_prepare_catalog_aligns_file_partition_dtypes_to_meta(monkeypatch, tmp_path):
-    """Normalize file-input dtypes before Dask validates partition metadata."""
-    first = tmp_path / "part1.parq"
-    second = tmp_path / "part2.parq"
-    first.write_text("", encoding="utf-8")
-    second.write_text("", encoding="utf-8")
-
-    cfg = {
-        "input": {
-            "catalog_path": str(tmp_path),
-            "catalog_pattern": "*.parq",
             "ra_col": "ra",
             "dec_col": "dec",
         },
         "photometry": {"enabled": False},
-        "output": {},
     }
-    meta_input = pd.DataFrame(
-        {
-            "ra": pd.Series(dtype="float64"),
-            "dec": pd.Series(dtype="float64"),
-            "band": pd.Series(dtype="str"),
-        }
-    )
 
-    monkeypatch.setattr("science_catalogs.catalog.configure_dustmaps_path", lambda dust, client=None: None)
-    monkeypatch.setattr("science_catalogs.catalog.reorder_and_rechunk", lambda ddf, output_cfg, **kwargs: ddf)
-    monkeypatch.setattr("science_catalogs.catalog.detect_and_read", lambda *args, **kwargs: meta_input.copy())
-    monkeypatch.setattr(
-        "science_catalogs.processing.detect_and_read",
-        lambda *args, **kwargs: pd.DataFrame(
-            {
-                "ra": [10.0],
-                "dec": [-20.0],
-                "band": pd.Series(["g"], dtype=object),
-            }
-        ),
-    )
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    intermediate = prepared.prepared_input.catalog_path
+    try:
+        assert prepared.input_files == [str(first), str(second)]
+        assert intermediate.is_dir()
+        assert sorted(prepared.ddf.compute()["id"]) == [1, 2]
+    finally:
+        prepared.close()
 
-    prepared = prepare_catalog("unused.yml", config=cfg)
-    result = prepared.ddf.compute()
-
-    # Dask may promote pandas object strings to string[pyarrow] according to
-    # dataframe.convert-string.  The computed partition must match the Dask
-    # collection metadata after that normalization, not the pre-Dask pandas
-    # metadata.
-    assert result["band"].dtype == prepared.ddf._meta["band"].dtype
-    assert result["band"].tolist() == ["g", "g"]
+    assert not intermediate.parent.exists()
+    assert first.is_file() and second.is_file()
 
 
 def test_prepare_catalog_reads_hats_input(monkeypatch, tmp_path):
@@ -482,7 +328,9 @@ def test_prepare_catalog_reads_hats_input(monkeypatch, tmp_path):
     result = prepared.ddf.compute()
 
     assert prepared.input_files == [str(hats_path)]
-    assert calls["path"] == str(hats_path)
+    assert Path(calls["path"]) == hats_path
+    prepared.close()
+    assert hats_path.is_dir()
     assert calls["client"] is fake_client
     assert calls["columns"] == ["object_id", "ra", "dec", "MAG_G_DERED", "MAGERR_G"]
     assert "transform_divisions" not in calls["map_partitions_kwargs"]
@@ -514,13 +362,42 @@ def test_prepare_catalog_reads_parquet_input_as_delayed_partitions(tmp_path):
         "output": {},
     }
 
-    prepared = prepare_catalog("unused.yml", config=cfg)
+    prepared = prepare_catalog("unused.yml", config=cfg, working_dir=tmp_path)
+    try:
+        result = prepared.ddf.compute()
+    finally:
+        prepared.close()
 
     assert isinstance(prepared.ddf.to_delayed(), list)
-    assert prepared.ddf.compute().to_dict("records") == [
+    assert result.sort_values("object_id").to_dict("records") == [
         {"object_id": 1, "ra": 10.0, "dec": -20.0},
         {"object_id": 2, "ra": 11.0, "dec": -21.0},
     ]
+
+
+def test_prepare_catalog_converts_hdf5_in_blocks(tmp_path, monkeypatch):
+    """Read the writer's HDF5 layout through more than one staging block."""
+    from science_catalogs.utils import io_readers
+    from science_catalogs.utils.writers import _write_pdf
+
+    source = pd.DataFrame({"object_id": [1, 2, 3], "ra": [10.0, 11.0, 12.0], "dec": [-20.0, -21.0, -22.0]})
+    path = _write_pdf(source, str(tmp_path), "input", 0, "h5", None)
+    read_blocks = io_readers.iter_hdf5_blocks
+
+    def read_small_blocks(path):
+        return read_blocks(path, rows_per_block=2)
+
+    monkeypatch.setattr(io_readers, "iter_hdf5_blocks", read_small_blocks)
+    config = {
+        "input": {"catalog_path": path, "ra_col": "ra", "dec_col": "dec"},
+        "photometry": {"enabled": False},
+    }
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        actual = prepared.ddf.compute().sort_values("object_id").reset_index(drop=True)
+        pd.testing.assert_frame_equal(actual[source.columns], source, check_dtype=False)
+    finally:
+        prepared.close()
 
 
 def test_prepare_catalog_reads_all_hats_columns_by_default(monkeypatch, tmp_path, caplog):
@@ -594,7 +471,95 @@ def test_prepare_catalog_uses_programmatic_config_on_file_workers(tmp_path):
         "output": {},
     }
 
-    prepared = prepare_catalog(str(config_path), config=cfg)
-    result = prepared.ddf.compute()
+    prepared = prepare_catalog(str(config_path), config=cfg, working_dir=tmp_path)
+    try:
+        result = prepared.ddf.compute()
+    finally:
+        prepared.close()
 
     assert result.to_dict("records") == [{"id": 1, "ra": 10.0, "dec": -20.0}]
+
+
+def test_prepare_catalog_applies_cone_before_projection(tmp_path):
+    """Select across RA zero and omit coordinates from the requested output."""
+    path = tmp_path / "input.csv"
+    path.write_text("id,ra,dec\n1,359.9,0\n2,0.1,0\n3,20,0\n", encoding="utf-8")
+    config = {
+        "input": {
+            "catalog_path": str(path),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "user_selected_cols": ["id"],
+            "spatial_filter": {"type": "cone", "ra": 0, "dec": 0, "radius": 12, "unit": "arcmin"},
+        },
+        "photometry": {"enabled": False},
+    }
+
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        actual = prepared.ddf.compute()
+        assert list(actual.columns) == ["id"]
+        assert sorted(actual["id"]) == [1, 2]
+    finally:
+        prepared.close()
+
+
+@pytest.mark.parametrize(("values", "expected"), [(3828, [1]), ([3828, 3830], [1, 3]), (99, [])])
+def test_prepare_catalog_applies_tract_before_projection(tmp_path, values, expected):
+    """Select matching rows by a custom tract column and project it out afterward."""
+    path = tmp_path / "input.csv"
+    path.write_text(
+        "id,ra,dec,region_id\n1,10.0,0.0,3828\n2,11.0,0.0,3829\n3,12.0,0.0,3830\n",
+        encoding="utf-8",
+    )
+    config = {
+        "input": {
+            "catalog_path": str(path),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "user_selected_cols": ["id"],
+            "spatial_filter": {"type": "tract", "column": "region_id", "values": values},
+        },
+        "photometry": {"enabled": False},
+    }
+
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        actual = prepared.ddf.compute()
+        assert list(actual.columns) == ["id"]
+        assert sorted(actual["id"]) == expected
+    finally:
+        prepared.close()
+
+
+def test_prepare_catalog_named_field_matches_explicit_cone(tmp_path):
+    """Reuse one HATS catalog and obtain the same rows for both cone definitions."""
+    source = tmp_path / "input.csv"
+    source.write_text(
+        "id,ra,dec\n1,150.1,2.1\n2,151.0,2.1\n3,160.0,2.1\n",
+        encoding="utf-8",
+    )
+    config = {
+        "input": {"catalog_path": str(source), "ra_col": "ra", "dec_col": "dec"},
+        "photometry": {"enabled": False},
+    }
+    original = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        config["input"]["catalog_path"] = str(original.prepared_input.catalog_path)
+        config["input"]["user_selected_cols"] = ["id"]
+        filters = (
+            {"type": "named_field", "name": "DDF COSMOS"},
+            {"type": "cone", "ra": 150.1, "dec": 2.1, "radius": 2.15},
+        )
+        for spatial_filter in filters:
+            config["input"]["spatial_filter"] = spatial_filter
+            prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+            try:
+                result = prepared.ddf.compute()
+                assert list(result.columns) == ["id"]
+                assert sorted(result["id"]) == [1, 2]
+            finally:
+                prepared.close()
+            assert original.prepared_input.catalog_path.is_dir()
+    finally:
+        original.close()
