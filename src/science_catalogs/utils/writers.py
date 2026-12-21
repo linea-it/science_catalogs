@@ -238,7 +238,7 @@ def _create_hats_client(client):
     from distributed import Client
 
     if client is None:
-        return Client(processes=False)
+        return Client(processes=False, dashboard_address=None)
 
     scheduler_address = client.scheduler_info().get("address")
     if not scheduler_address:
