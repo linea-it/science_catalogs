@@ -11,6 +11,7 @@ from science_catalogs.catalog import (
     _preflight_input_source,
     _resolve_input_source,
     prepare_catalog,
+    write_catalog,
 )
 
 
@@ -674,3 +675,47 @@ def test_prepare_catalog_cleans_intermediate_when_tract_column_is_missing(tmp_pa
         prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
     assert not list(tmp_path.glob("input-hats-*"))
     assert source.is_file()
+
+
+def test_empty_cone_cannot_replace_existing_hats_collection(tmp_path):
+    """Reject an empty HATS output before removing the previous collection."""
+    from hats.io.validation import is_valid_collection
+
+    source = tmp_path / "objects.parquet"
+    pd.DataFrame({"id": [812], "ra": [10.0], "dec": [-20.0]}).to_parquet(source)
+    config = {
+        "input": {"catalog_path": str(source), "ra_col": "ra", "dec_col": "dec"},
+        "photometry": {"enabled": False},
+        "output": {"save_as": "hats", "hats_artifact_name": "objects", "on_existing": "replace"},
+    }
+    output_dir = str(tmp_path / "output")
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        (collection_path,) = write_catalog(prepared, output_dir)
+    finally:
+        prepared.close()
+    assert is_valid_collection(collection_path)
+
+    config["input"]["spatial_filter"] = {"type": "cone", "ra": 190, "dec": 20, "radius": 0.001}
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        with pytest.raises(ValueError, match="HATS collection from a catalog with zero rows"):
+            write_catalog(prepared, output_dir)
+    finally:
+        prepared.close()
+    assert is_valid_collection(collection_path)
+
+
+def test_prepare_catalog_cleans_intermediate_for_invalid_rechunk_order(tmp_path):
+    """Remove temporary input when order validation fails before submitting reads."""
+    source = tmp_path / "objects.parquet"
+    pd.DataFrame({"ra": [10.0], "dec": [-20.0]}).to_parquet(source)
+    config = {
+        "input": {"catalog_path": str(source), "ra_col": "ra", "dec_col": "dec"},
+        "photometry": {"enabled": False},
+        "output": {"target_rows_per_part": 10, "order_by": "missing"},
+    }
+
+    with pytest.raises(ValueError, match="order_by columns not found"):
+        prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    assert not list(tmp_path.glob("input-hats-*"))

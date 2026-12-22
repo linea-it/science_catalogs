@@ -415,6 +415,11 @@ def prepare_catalog(
         input_source, inputs, work_path, client=client, filter_columns=filter_columns
     )
     can_cleanup = True
+
+    def mark_reads_started():
+        nonlocal can_cleanup
+        can_cleanup = False
+
     try:
         processing_cfg = cfg
         if prepared_input.index_columns:
@@ -454,12 +459,7 @@ def prepare_catalog(
         partitions = processed_ddf.to_delayed()
         meta = processed_ddf._meta
         ddf = dd.from_delayed(partitions, meta=meta) if partitions else dd.from_pandas(meta, npartitions=1)
-        # Rechunking with a row target can submit reads to the scheduler.
-        can_cleanup = (
-            output_cfg.get("target_rows_per_part") in (None, False)
-            or output_cfg.get("partitioning_mode") == "preserve"
-        )
-        ddf_out = reorder_and_rechunk(ddf, output_cfg)
+        ddf_out = reorder_and_rechunk(ddf, output_cfg, before_compute=mark_reads_started)
 
         return PreparedCatalog(
             config=cfg,

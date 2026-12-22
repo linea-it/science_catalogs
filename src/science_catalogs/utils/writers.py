@@ -107,7 +107,12 @@ def _write_pdf(
     i: int,
     ext: str,
     col_for_name: str | None,
+    *,
+    skip_empty: bool = False,
 ):
+    if skip_empty and len(pdf) == 0:
+        return None
+
     tag = None
     if col_for_name is not None and col_for_name in pdf.columns:
         uniques = pd.unique(pdf[col_for_name])
@@ -136,11 +141,11 @@ _write_part = delayed(_write_pdf)
 
 
 @delayed
-def _write_preserved_part(pdf, base_dir, suffix, index, ext, col_for_name, target):
+def _write_preserved_part(pdf, base_dir, suffix, index, ext, col_for_name, target, skip_empty=False):
     # A 25% tolerance avoids splitting files just above the target. Large source
     # partitions are sliced and written sequentially in the SAME worker task.
     if target in (None, False) or len(pdf) <= target * 1.25:
-        return (_write_pdf(pdf, base_dir, suffix, index, ext, col_for_name),)
+        return (_write_pdf(pdf, base_dir, suffix, index, ext, col_for_name, skip_empty=skip_empty),)
     chunks = math.ceil(len(pdf) / target)
     rows = math.ceil(len(pdf) / chunks)
     return tuple(
@@ -152,7 +157,13 @@ def _write_preserved_part(pdf, base_dir, suffix, index, ext, col_for_name, targe
 
 
 def write_partitions(
-    ddf_out: dd.DataFrame, output_cfg: dict[str, Any], data_dir: str, suffix: str, *, client=None
+    ddf_out: dd.DataFrame,
+    output_cfg: dict[str, Any],
+    data_dir: str,
+    suffix: str,
+    *,
+    client=None,
+    skip_empty: bool = False,
 ):
     """Write each partition to disk using the configured output format."""
     ext_map = {"parquet": "parquet", "csv": "csv", "hdf5": "h5"}
@@ -168,13 +179,21 @@ def write_partitions(
     if preserve:
         tasks = [
             _write_preserved_part(
-                part, data_dir, suffix, i, ext, col_for_name, output_cfg.get("target_rows_per_part")
+                part,
+                data_dir,
+                suffix,
+                i,
+                ext,
+                col_for_name,
+                output_cfg.get("target_rows_per_part"),
+                skip_empty=skip_empty,
             )
             for i, part in enumerate(delayed_parts)
         ]
     else:
         tasks = [
-            _write_part(part, data_dir, suffix, i, ext, col_for_name) for i, part in enumerate(delayed_parts)
+            _write_part(part, data_dir, suffix, i, ext, col_for_name, skip_empty=skip_empty)
+            for i, part in enumerate(delayed_parts)
         ]
     logger.info("Writing %d %s partition(s)", len(tasks), ext)
     limit = output_cfg.get("staging_max_in_flight_tasks")
@@ -228,7 +247,8 @@ def write_partitions(
                             future.release()
                 completed += len(batch)
                 pending = 0
-    written_paths = tuple(path for paths in results for path in paths) if preserve else tuple(results)
+    paths = (path for batch in results for path in batch) if preserve else iter(results)
+    written_paths = tuple(path for path in paths if path is not None)
     logger.info("Finished writing %d partition(s)", len(written_paths))
     return written_paths
 
@@ -397,12 +417,6 @@ def write_hats_catalog(
     except Exception as exc:  # pragma: no cover
         raise RuntimeError("hats-import not available in the environment") from exc
 
-    if on_existing == "replace" and artifact_path.exists():
-        if artifact_path.is_dir():
-            shutil.rmtree(artifact_path)
-        else:
-            artifact_path.unlink()
-
     # The staging files must live on a filesystem shared by Dask workers.
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{artifact_name}_staging_", dir=str(output_path)))
 
@@ -416,8 +430,12 @@ def write_hats_catalog(
             # bounded path, even if some worker writes have not stopped yet.
             if staging_cfg.get("partitioning_mode") == "preserve":
                 cleanup_staging = False
-            written_paths = write_partitions(ddf_out, staging_cfg, str(staging_dir), suffix, client=client)
+            written_paths = write_partitions(
+                ddf_out, staging_cfg, str(staging_dir), suffix, client=client, skip_empty=True
+            )
             cleanup_staging = True
+            if not written_paths:
+                raise ValueError("Cannot write a HATS collection from a catalog with zero rows")
 
         if source_format == "parquet":
             file_reader = ParquetPyarrowReader()
@@ -482,6 +500,11 @@ def write_hats_catalog(
         import_error = None
 
         try:
+            if on_existing == "replace" and artifact_path.exists():
+                if artifact_path.is_dir():
+                    shutil.rmtree(artifact_path)
+                else:
+                    artifact_path.unlink()
             logger.info(
                 "Importing HATS collection %s with at most %d unfinished task(s)",
                 artifact_name,
