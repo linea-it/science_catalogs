@@ -77,8 +77,29 @@ def iter_hdf5_blocks(path, columns=None, *, rows_per_block=100_000):
             stop = min(start + rows_per_block, row_count)
             yield pd.DataFrame(
                 {name: _as_native_endian(table[name][start:stop]) for name in names},
-                index=pd.RangeIndex(stop - start),
+                index=pd.RangeIndex(start, stop),
             )
+
+
+def iter_indexed_parquet_blocks(path, columns=None):
+    """Read Parquet blocks with their original pandas index."""
+    from pyarrow.parquet import ParquetFile
+
+    with ParquetFile(path) as parquet:
+        index_metadata = (parquet.schema_arrow.pandas_metadata or {}).get("index_columns", [])
+        range_index = next((entry for entry in index_metadata if isinstance(entry, dict)), None)
+        offset = 0
+        for batch in parquet.iter_batches(columns=columns, use_pandas_metadata=True):
+            frame = batch.to_pandas()
+            if not index_metadata or range_index is not None:
+                start = range_index["start"] if range_index else 0
+                step = range_index["step"] if range_index else 1
+                name = range_index["name"] if range_index else None
+                frame.index = pd.RangeIndex(
+                    start + offset * step, start + (offset + len(frame)) * step, step, name=name
+                )
+                offset += len(frame)
+            yield frame
 
 
 def _as_native_endian(values):

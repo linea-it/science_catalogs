@@ -14,6 +14,7 @@ class PreparedHatsInput:
 
     catalog_path: Path
     temporary_dir: Path | None = None
+    index_columns: tuple[str, ...] = ()
 
     @property
     def temporary(self) -> bool:
@@ -30,6 +31,20 @@ class PreparedHatsInput:
                     raise
 
 
+def validate_file_input_coordinates(input_config: Mapping[str, Any]) -> None:
+    """Require names for both coordinate columns before converting input files."""
+    missing = [
+        f"input.{key}"
+        for key in ("ra_col", "dec_col")
+        if not isinstance(input_config.get(key), str) or not input_config[key].strip()
+    ]
+    if missing:
+        raise ValueError(
+            "File input requires coordinate column names for HATS conversion, "
+            f"even without a spatial filter. Missing or invalid: {', '.join(missing)}"
+        )
+
+
 class HatsConverter:
     """Convert supported input files into a HATS catalog."""
 
@@ -39,6 +54,8 @@ class HatsConverter:
         input_config: Mapping[str, Any],
         working_dir: Path,
         client=None,
+        *,
+        filter_columns: tuple[str, ...] = (),
     ) -> PreparedHatsInput:
         """Create an intermediate HATS catalog."""
         from hats.io.validation import is_valid_catalog
@@ -48,7 +65,12 @@ class HatsConverter:
         from pyarrow import types as arrow_types
         from pyarrow.parquet import read_schema
 
-        from science_catalogs.utils.io_readers import HDF5_SUFFIXES, detect_and_read, iter_hdf5_blocks
+        from science_catalogs.utils.io_readers import (
+            HDF5_SUFFIXES,
+            detect_and_read,
+            iter_hdf5_blocks,
+            iter_indexed_parquet_blocks,
+        )
         from science_catalogs.utils.writers import (
             _HATS_CLIENT_CLOSE_TIMEOUT_SECONDS,
             _create_hats_client,
@@ -58,8 +80,14 @@ class HatsConverter:
         dec_column = input_config.get("dec_col")
         if not input_files:
             raise ValueError("At least one input file is required")
-        if not all(isinstance(name, str) and name.strip() for name in (ra_column, dec_column)):
-            raise ValueError("HATS conversion requires input.ra_col and input.dec_col")
+        validate_file_input_coordinates(input_config)
+
+        selected = input_config.get("user_selected_cols")
+        columns = (
+            list(dict.fromkeys([*selected, ra_column, dec_column, *filter_columns])) if selected else None
+        )
+        preserve_index = input_config.get("is_id_in_index", False)
+        index_columns: tuple[str, ...] = ()
 
         run_dir = Path(mkdtemp(prefix="input-hats-", dir=working_dir))
         staging_dir = run_dir / "staging"
@@ -69,17 +97,26 @@ class HatsConverter:
             parquet_paths = []
             for index, path in enumerate(map(Path, input_files)):
                 suffix = path.suffix.lower()
-                if suffix in {".parquet", ".pq", ".parq"}:
+                is_parquet = suffix in {".parquet", ".pq", ".parq"}
+                if is_parquet and not preserve_index:
                     parts = [path]
                 else:
-                    frames = (
-                        iter_hdf5_blocks(path)
-                        if suffix in HDF5_SUFFIXES
-                        else (detect_and_read(str(path), columns=None),)
-                    )
+                    if is_parquet:
+                        frames = iter_indexed_parquet_blocks(path, columns)
+                    elif suffix in HDF5_SUFFIXES:
+                        frames = iter_hdf5_blocks(path, columns)
+                    else:
+                        frames = (detect_and_read(str(path), columns=columns),)
                     staging_dir.mkdir(exist_ok=True)
                     parts = []
                     for block, frame in enumerate(frames):
+                        if preserve_index:
+                            levels = frame.index.nlevels
+                            frame = frame.reset_index()
+                            current_index_columns = tuple(frame.columns[:levels])
+                            if index_columns and current_index_columns != index_columns:
+                                raise ValueError(f"{path}: inconsistent input index columns")
+                            index_columns = current_index_columns
                         parquet_path = staging_dir / f"part-{index:06d}-{block:06d}.parquet"
                         frame.to_parquet(parquet_path, index=False)
                         parts.append(parquet_path)
@@ -129,7 +166,9 @@ class HatsConverter:
                 raise RuntimeError(f"HATS import produced an invalid catalog: {catalog_path}")
             if staging_dir.exists():
                 rmtree(staging_dir)
-            return PreparedHatsInput(catalog_path=catalog_path, temporary_dir=run_dir)
+            return PreparedHatsInput(
+                catalog_path=catalog_path, temporary_dir=run_dir, index_columns=index_columns
+            )
         except BaseException as exc:
             if safe_to_clean:
                 try:
@@ -148,6 +187,8 @@ class InputPreparer:
         input_config: Mapping[str, Any],
         working_dir: Path,
         client=None,
+        *,
+        filter_columns: tuple[str, ...] = (),
     ) -> PreparedHatsInput:
         """Resolve the input as a HATS catalog."""
         source = input_source.get("source")
@@ -163,6 +204,7 @@ class InputPreparer:
                 input_config=input_config,
                 working_dir=working_dir,
                 client=client,
+                filter_columns=filter_columns,
             )
 
         raise ValueError(f"Unsupported input source: {source!r}")

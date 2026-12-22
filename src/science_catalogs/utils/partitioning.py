@@ -65,8 +65,11 @@ def reorder_and_rechunk(
     else:
         part_lengths = np.asarray(ddf_in.map_partitions(len).compute(), dtype=int)
     total_rows = int(part_lengths.sum())
+    if total_rows == 0:
+        return dd.from_pandas(ddf_in._meta, npartitions=1)
+
     target_rows = int(output_cfg.get("target_rows_per_part"))
-    n_parts = max(1, math.ceil(total_rows / target_rows))
+    n_parts = math.ceil(total_rows / target_rows)
 
     base = total_rows // n_parts
     remainder = total_rows % n_parts

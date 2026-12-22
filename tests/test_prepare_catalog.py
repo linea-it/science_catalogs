@@ -384,8 +384,8 @@ def test_prepare_catalog_converts_hdf5_in_blocks(tmp_path, monkeypatch):
     path = _write_pdf(source, str(tmp_path), "input", 0, "h5", None)
     read_blocks = io_readers.iter_hdf5_blocks
 
-    def read_small_blocks(path):
-        return read_blocks(path, rows_per_block=2)
+    def read_small_blocks(path, columns):
+        return read_blocks(path, columns, rows_per_block=2)
 
     monkeypatch.setattr(io_readers, "iter_hdf5_blocks", read_small_blocks)
     config = {
@@ -563,3 +563,114 @@ def test_prepare_catalog_named_field_matches_explicit_cone(tmp_path):
             assert original.prepared_input.catalog_path.is_dir()
     finally:
         original.close()
+
+
+def test_prepare_catalog_preserves_original_parquet_index(tmp_path):
+    """Materialize the scientific ID instead of the HATS spatial index."""
+    source = tmp_path / "indexed.parquet"
+    pd.DataFrame(
+        {"ra": [10.0], "dec": [-20.0], "x": [2.5]},
+        index=pd.Index([812], name="object_id"),
+    ).to_parquet(source)
+    config = {
+        "input": {
+            "catalog_path": str(source),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "is_id_in_index": True,
+            "user_selected_cols": ["ra", "dec", "x"],
+        },
+        "photometry": {"enabled": False},
+    }
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        result = prepared.ddf.compute()
+        assert list(result.columns) == ["object_id", "ra", "dec", "x"]
+        assert result["object_id"].tolist() == [812]
+    finally:
+        prepared.close()
+
+
+@pytest.mark.parametrize(
+    ("spatial_filter", "output"),
+    [
+        ({"type": "cone", "ra": 190, "dec": 20, "radius": 0.001}, {}),
+        ({"type": "tract", "values": [99]}, {"target_rows_per_part": 10}),
+    ],
+    ids=["cone-outside-coverage", "tract-with-rechunking"],
+)
+def test_prepare_catalog_empty_filter_preserves_schema(tmp_path, spatial_filter, output):
+    """Return a typed empty frame for both spatial and row-level empty selections."""
+    source = tmp_path / "objects.parquet"
+    frame = pd.DataFrame({"object_id": [812], "ra": [10.0], "dec": [-20.0], "tract": [1]})
+    frame.to_parquet(source)
+    config = {
+        "input": {
+            "catalog_path": str(source),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "user_selected_cols": ["object_id", "ra"],
+            "spatial_filter": spatial_filter,
+        },
+        "photometry": {"enabled": False},
+        "output": output,
+    }
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        result = prepared.ddf.compute()
+        assert result.empty
+        assert list(result.columns) == ["object_id", "ra"]
+        assert result.dtypes["object_id"].kind == "i"
+        assert result.dtypes["ra"].kind == "f"
+    finally:
+        prepared.close()
+
+
+def test_prepare_catalog_projects_fits_before_loading_vector_column(tmp_path):
+    """Only read requested scalar columns and columns required by conversion or filtering."""
+    from astropy.io import fits
+
+    source = tmp_path / "objects.fits"
+    fits.BinTableHDU.from_columns(
+        [
+            fits.Column(name="id", format="K", array=[812, 813]),
+            fits.Column(name="ra", format="D", array=[10.0, 11.0]),
+            fits.Column(name="dec", format="D", array=[-20.0, -21.0]),
+            fits.Column(name="tract", format="K", array=[1, 2]),
+            fits.Column(name="vector", format="2D", array=[[1.0, 2.0], [3.0, 4.0]]),
+        ]
+    ).writeto(source)
+    config = {
+        "input": {
+            "catalog_path": str(source),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "user_selected_cols": ["id"],
+            "spatial_filter": {"type": "tract", "values": 1},
+        },
+        "photometry": {"enabled": False},
+    }
+    prepared = prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    try:
+        assert prepared.ddf.compute().to_dict("records") == [{"id": 812}]
+    finally:
+        prepared.close()
+
+
+def test_prepare_catalog_cleans_intermediate_when_tract_column_is_missing(tmp_path):
+    """Remove the converted input if building the filter graph fails."""
+    source = tmp_path / "objects.parquet"
+    pd.DataFrame({"ra": [10.0], "dec": [-20.0]}).to_parquet(source)
+    config = {
+        "input": {
+            "catalog_path": str(source),
+            "ra_col": "ra",
+            "dec_col": "dec",
+            "spatial_filter": {"type": "tract", "column": "missing_tract", "values": 1},
+        },
+        "photometry": {"enabled": False},
+    }
+    with pytest.raises(ValueError, match="missing_tract.*missing from the catalog"):
+        prepare_catalog("unused.yml", config=config, working_dir=tmp_path)
+    assert not list(tmp_path.glob("input-hats-*"))
+    assert source.is_file()

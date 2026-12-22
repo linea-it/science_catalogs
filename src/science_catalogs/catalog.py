@@ -18,7 +18,11 @@ from dask import dataframe as dd
 from dask.distributed import Client, wait
 
 from science_catalogs.executor import get_executor
-from science_catalogs.input_preparation import InputPreparer, PreparedHatsInput
+from science_catalogs.input_preparation import (
+    InputPreparer,
+    PreparedHatsInput,
+    validate_file_input_coordinates,
+)
 from science_catalogs.processing import process_dataframe
 from science_catalogs.spatial import create_spatial_filter, parse_spatial_filter
 from science_catalogs.utils.config import (
@@ -401,27 +405,42 @@ def prepare_catalog(
 
     selected_columns = list(inputs.get("user_selected_cols", []) or []) or "all"
     spatial_config = parse_spatial_filter(inputs.get("spatial_filter"))
-    prepared_input = InputPreparer().prepare(input_source, inputs, work_path, client=client)
+    spatial_filter = create_spatial_filter(spatial_config) if spatial_config is not None else None
+    filter_columns = (
+        spatial_filter.required_columns(inputs.get("ra_col"), inputs.get("dec_col"))
+        if spatial_filter is not None and input_source["source"] == "files"
+        else ()
+    )
+    prepared_input = InputPreparer().prepare(
+        input_source, inputs, work_path, client=client, filter_columns=filter_columns
+    )
+    can_cleanup = True
     try:
+        processing_cfg = cfg
+        if prepared_input.index_columns:
+            # The original identifiers are now data columns. LSDB owns the spatial index.
+            processing_cfg = {**cfg, "input": {**inputs, "is_id_in_index": False}}
+            if isinstance(selected_columns, list):
+                selected_columns = list(dict.fromkeys((*prepared_input.index_columns, *selected_columns)))
         hats_catalog = open_lsdb_catalog(
             prepared_input.catalog_path,
             client=client,
-            columns=selected_columns if spatial_config is None else "all",
+            columns=selected_columns if spatial_filter is None else "all",
         )
-        if spatial_config is not None:
-            hats_catalog = create_spatial_filter(spatial_config).apply(hats_catalog)
+        if spatial_filter is not None:
+            hats_catalog = spatial_filter.apply(hats_catalog)
             if isinstance(selected_columns, list):
                 hats_catalog = hats_catalog[selected_columns]
         processed_catalog = hats_catalog.map_partitions(
             process_dataframe,
-            cfg,
+            processing_cfg,
             will_mag=will_mag,
             will_dered_flux=will_dered_flux,
             will_dered_mag=will_dered_mag,
             source_name=str(prepared_input.catalog_path),
             meta=_build_processed_meta(
                 hats_catalog.to_dask_dataframe(),
-                cfg,
+                processing_cfg,
                 will_mag=will_mag,
                 will_dered_flux=will_dered_flux,
                 will_dered_mag=will_dered_mag,
@@ -432,7 +451,14 @@ def prepare_catalog(
         # clear_divisions() on that dataframe can incorrectly return a Scalar.
         # Rebuilding from its delayed partitions clears the divisions while
         # preserving a dataframe collection for downstream writers.
-        ddf = dd.from_delayed(processed_ddf.to_delayed(), meta=processed_ddf._meta)
+        partitions = processed_ddf.to_delayed()
+        meta = processed_ddf._meta
+        ddf = dd.from_delayed(partitions, meta=meta) if partitions else dd.from_pandas(meta, npartitions=1)
+        # Rechunking with a row target can submit reads to the scheduler.
+        can_cleanup = (
+            output_cfg.get("target_rows_per_part") in (None, False)
+            or output_cfg.get("partitioning_mode") == "preserve"
+        )
         ddf_out = reorder_and_rechunk(ddf, output_cfg)
 
         return PreparedCatalog(
@@ -447,7 +473,13 @@ def prepare_catalog(
         )
     except BaseException as exc:
         if prepared_input.temporary:
-            exc.add_note(f"HATS intermediate preserved at {prepared_input.temporary_dir}")
+            if can_cleanup:
+                try:
+                    prepared_input.cleanup()
+                except OSError as cleanup_error:
+                    exc.add_note(f"Could not remove {prepared_input.temporary_dir}: {cleanup_error}")
+            else:
+                exc.add_note(f"HATS intermediate preserved at {prepared_input.temporary_dir}")
         raise
 
 
@@ -629,7 +661,14 @@ def build_catalog(
             len(plan.catalogs),
             label,
         )
-        resolved_sources.append(_resolve_input_source(spec.config.get("input", {})))
+        inputs = spec.config.get("input", {})
+        source = _resolve_input_source(inputs)
+        if source["source"] == "files":
+            try:
+                validate_file_input_coordinates(inputs)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+        resolved_sources.append(source)
 
     execution_cfg = plan.execution_cfg
     executor_name = execution_cfg.get("executor", "local")

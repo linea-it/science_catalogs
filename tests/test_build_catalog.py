@@ -62,7 +62,8 @@ def _patch_runtime(monkeypatch):
 
 def _patch_single_plan(monkeypatch, config=None):
     """Use a validated-looking single-catalog plan without reading a YAML file."""
-    cfg = config or {"execution": {}}
+    cfg = {"execution": {}, "input": {"ra_col": "ra", "dec_col": "dec"}}
+    cfg.update(config or {})
     plan = CatalogBuildPlan(
         catalogs=[CatalogBuildSpec(name=None, config=cfg)],
         execution_cfg=cfg.get("execution", {}),
@@ -227,8 +228,12 @@ def test_build_catalog_processes_batch_sequentially_on_one_cluster(monkeypatch):
     _patch_runtime(monkeypatch)
     plan = CatalogBuildPlan(
         catalogs=[
-            CatalogBuildSpec(name="first", config={"input": {"catalog_path": "first"}}),
-            CatalogBuildSpec(name="second", config={"input": {"catalog_path": "second"}}),
+            CatalogBuildSpec(
+                name="first", config={"input": {"catalog_path": "first", "ra_col": "ra", "dec_col": "dec"}}
+            ),
+            CatalogBuildSpec(
+                name="second", config={"input": {"catalog_path": "second", "ra_col": "ra", "dec_col": "dec"}}
+            ),
         ],
         execution_cfg={},
         is_batch=True,
@@ -287,3 +292,46 @@ def test_build_catalog_cleans_up_after_cluster_closes_on_write_failure(monkeypat
     with pytest.raises(RuntimeError, match="write failed"):
         build_catalog("config.yml", output_dir="/tmp/out")
     assert prepared.closed
+
+
+@pytest.mark.parametrize(
+    ("coordinate_settings", "missing"),
+    [
+        ("", r"input\.ra_col, input\.dec_col"),
+        ("  ra_col: ra\n", r"input\.dec_col"),
+        ("  ra_col: ' '\n  dec_col: dec\n", r"input\.ra_col"),
+    ],
+)
+def test_build_catalog_rejects_missing_file_coordinates_before_executor(
+    monkeypatch, tmp_path, coordinate_settings, missing
+):
+    """Require both coordinate columns for file inputs even without a spatial filter."""
+    (tmp_path / "objects.csv").write_text("id\n812\n", encoding="utf-8")
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        "input:\n  catalog_path: objects.csv\n"
+        + coordinate_settings
+        + "photometry:\n  enabled: false\noutput:\n  save_as: parquet\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_executor(_config):
+        pytest.fail("Dask must not start with missing coordinate settings")
+
+    monkeypatch.setattr("science_catalogs.catalog.get_executor", unexpected_executor)
+    with pytest.raises(ValueError, match=rf"even without a spatial filter.*{missing}"):
+        build_catalog(str(config_path), output_dir=str(tmp_path / "output"))
+
+
+def test_build_catalog_accepts_hats_source_without_coordinate_overrides(monkeypatch):
+    """Use the coordinate metadata of an existing HATS catalog."""
+    _patch_runtime(monkeypatch)
+    _patch_single_plan(monkeypatch, {"input": {"catalog_path": "/existing/hats"}})
+    monkeypatch.setattr(
+        "science_catalogs.catalog._resolve_input_source",
+        lambda cfg: {"source": "hats", "catalog_path": cfg["catalog_path"]},
+    )
+    monkeypatch.setattr("science_catalogs.catalog.prepare_catalog", lambda *args, **kwargs: _Prepared())
+    monkeypatch.setattr("science_catalogs.catalog.write_catalog", lambda *args, **kwargs: ("part.parquet",))
+    assert build_catalog("config.yml", output_dir="/tmp/out") == "part.parquet"
