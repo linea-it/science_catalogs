@@ -15,11 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from dask import dataframe as dd
-from dask import delayed
 from dask.distributed import Client, wait
 
 from science_catalogs.executor import get_executor
-from science_catalogs.processing import process_dataframe, process_files_df
+from science_catalogs.input_preparation import (
+    InputPreparer,
+    PreparedHatsInput,
+    validate_file_input_coordinates,
+)
+from science_catalogs.processing import process_dataframe
+from science_catalogs.spatial import create_spatial_filter, parse_spatial_filter
 from science_catalogs.utils.config import (
     decide_photometry_suffix,
     decide_suffix_and_flags,
@@ -60,6 +65,12 @@ class PreparedCatalog:
     ra_col: str | None
     dec_col: str | None
     input_files: list[str] = field(default_factory=list)
+    prepared_input: PreparedHatsInput | None = field(default=None, repr=False)
+
+    def close(self) -> None:
+        """Remove the intermediate after all computations using it have ended."""
+        if self.prepared_input is not None:
+            self.prepared_input.cleanup()
 
 
 @dataclass(slots=True)
@@ -92,7 +103,7 @@ def _load_yaml_config(config_path: str) -> dict[str, Any]:
 
 def load_catalog_config(config_path: str) -> dict[str, Any]:
     """Load a catalog-processing YAML config from disk."""
-    return normalize_catalog_config(_load_yaml_config(config_path))
+    return normalize_catalog_config(_load_yaml_config(config_path), config_dir=Path(config_path).parent)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -110,7 +121,7 @@ def load_build_plan(config_path: str) -> CatalogBuildPlan:
     """Load and validate either a legacy single catalog or a batch configuration."""
     raw = _load_yaml_config(config_path)
     if "batch" not in raw:
-        config = normalize_catalog_config(raw)
+        config = normalize_catalog_config(raw, config_dir=Path(config_path).parent)
         return CatalogBuildPlan(
             catalogs=[CatalogBuildSpec(name=None, config=config)],
             execution_cfg=config.get("execution", {}),
@@ -165,7 +176,7 @@ def load_build_plan(config_path: str) -> CatalogBuildPlan:
         if not isinstance(output_cfg, dict):
             raise ValueError(f"batch catalog '{name}' output must be a mapping")
         output_cfg.setdefault("on_existing", on_existing)
-        config = normalize_catalog_config(config)
+        config = normalize_catalog_config(config, config_dir=Path(config_path).parent)
 
         if config.get("output", {}).get("save_as", "parquet") == "hats":
             artifact_name = config["output"].get("hats_artifact_name")
@@ -352,9 +363,14 @@ def prepare_catalog(
     *,
     client=None,
     input_source: dict[str, Any] | None = None,
+    working_dir: str | Path | None = None,
 ) -> PreparedCatalog:
     """Build the lazy processed catalog from file inputs or an existing HATS catalog."""
-    cfg = normalize_catalog_config(config) if config is not None else load_catalog_config(config_path)
+    cfg = (
+        normalize_catalog_config(config, config_dir=Path(config_path).parent)
+        if config is not None
+        else load_catalog_config(config_path)
+    )
 
     inputs = cfg.get("input", {})
     dust = cfg.get("dust", {})
@@ -379,54 +395,57 @@ def prepare_catalog(
             dust,
         )
 
-    input_source = input_source or _preflight_input_source(cfg)
-
+    input_source = input_source if input_source is not None else _resolve_input_source(inputs)
+    work_path = Path(working_dir or output_cfg.get("base_path") or Path.cwd() / "data").resolve()
     if input_source["source"] == "files":
+        work_path.mkdir(parents=True, exist_ok=True)
         input_files = input_source["input_files"]
-        file_batches = input_source.get("file_batches") or _chunk_files(
-            input_files,
-            int(
-                inputs.get("files_per_partition", DEFAULT_FILES_PER_PARTITION) or DEFAULT_FILES_PER_PARTITION
-            ),
-        )
-        processed_meta = _build_file_processed_meta(
-            input_files[0],
-            cfg,
-            will_mag=will_mag,
-            will_dered_flux=will_dered_flux,
-            will_dered_mag=will_dered_mag,
-        )
-        delayed_dfs = [
-            delayed(process_files_df)(
-                paths,
-                cfg_path=cfg,
-                will_mag=will_mag,
-                will_dered_flux=will_dered_flux,
-                will_dered_mag=will_dered_mag,
-                output_columns=tuple(processed_meta.columns),
-                output_dtypes=processed_meta.dtypes.to_dict(),
-            )
-            for paths in file_batches
-        ]
-        ddf = dd.from_delayed(delayed_dfs, meta=processed_meta)
     else:
         input_files = [input_source["catalog_path"]]
-        selected_columns = list(inputs.get("user_selected_cols", []) or []) or "all"
+
+    selected_columns = list(inputs.get("user_selected_cols", []) or []) or "all"
+    spatial_config = parse_spatial_filter(inputs.get("spatial_filter"))
+    spatial_filter = create_spatial_filter(spatial_config) if spatial_config is not None else None
+    filter_columns = (
+        spatial_filter.required_columns(inputs.get("ra_col"), inputs.get("dec_col"))
+        if spatial_filter is not None and input_source["source"] == "files"
+        else ()
+    )
+    prepared_input = InputPreparer().prepare(
+        input_source, inputs, work_path, client=client, filter_columns=filter_columns
+    )
+    can_cleanup = True
+
+    def mark_reads_started():
+        nonlocal can_cleanup
+        can_cleanup = False
+
+    try:
+        processing_cfg = cfg
+        if prepared_input.index_columns:
+            # The original identifiers are now data columns. LSDB owns the spatial index.
+            processing_cfg = {**cfg, "input": {**inputs, "is_id_in_index": False}}
+            if isinstance(selected_columns, list):
+                selected_columns = list(dict.fromkeys((*prepared_input.index_columns, *selected_columns)))
         hats_catalog = open_lsdb_catalog(
-            input_source["catalog_path"],
+            prepared_input.catalog_path,
             client=client,
-            columns=selected_columns,
+            columns=selected_columns if spatial_filter is None else "all",
         )
+        if spatial_filter is not None:
+            hats_catalog = spatial_filter.apply(hats_catalog)
+            if isinstance(selected_columns, list):
+                hats_catalog = hats_catalog[selected_columns]
         processed_catalog = hats_catalog.map_partitions(
             process_dataframe,
-            cfg,
+            processing_cfg,
             will_mag=will_mag,
             will_dered_flux=will_dered_flux,
             will_dered_mag=will_dered_mag,
-            source_name=input_source["catalog_path"],
+            source_name=str(prepared_input.catalog_path),
             meta=_build_processed_meta(
                 hats_catalog.to_dask_dataframe(),
-                cfg,
+                processing_cfg,
                 will_mag=will_mag,
                 will_dered_flux=will_dered_flux,
                 will_dered_mag=will_dered_mag,
@@ -437,22 +456,31 @@ def prepare_catalog(
         # clear_divisions() on that dataframe can incorrectly return a Scalar.
         # Rebuilding from its delayed partitions clears the divisions while
         # preserving a dataframe collection for downstream writers.
-        ddf = dd.from_delayed(processed_ddf.to_delayed(), meta=processed_ddf._meta)
-    ddf_out = reorder_and_rechunk(
-        ddf,
-        output_cfg,
-        partition_row_counts=input_source.get("partition_row_counts"),
-    )
+        partitions = processed_ddf.to_delayed()
+        meta = processed_ddf._meta
+        ddf = dd.from_delayed(partitions, meta=meta) if partitions else dd.from_pandas(meta, npartitions=1)
+        ddf_out = reorder_and_rechunk(ddf, output_cfg, before_compute=mark_reads_started)
 
-    return PreparedCatalog(
-        config=cfg,
-        ddf=ddf_out,
-        suffix=suffix,
-        output_cfg=output_cfg,
-        ra_col=inputs.get("ra_col"),
-        dec_col=inputs.get("dec_col"),
-        input_files=input_files,
-    )
+        return PreparedCatalog(
+            config=cfg,
+            ddf=ddf_out,
+            suffix=suffix,
+            output_cfg=output_cfg,
+            ra_col=inputs.get("ra_col"),
+            dec_col=inputs.get("dec_col"),
+            input_files=input_files,
+            prepared_input=prepared_input,
+        )
+    except BaseException as exc:
+        if prepared_input.temporary:
+            if can_cleanup:
+                try:
+                    prepared_input.cleanup()
+                except OSError as cleanup_error:
+                    exc.add_note(f"Could not remove {prepared_input.temporary_dir}: {cleanup_error}")
+            else:
+                exc.add_note(f"HATS intermediate preserved at {prepared_input.temporary_dir}")
+        raise
 
 
 def _resolve_output_cfg(output_cfg: dict[str, Any], output_format: str | None) -> dict[str, Any]:
@@ -633,7 +661,14 @@ def build_catalog(
             len(plan.catalogs),
             label,
         )
-        resolved_sources.append(_preflight_input_source(spec.config))
+        inputs = spec.config.get("input", {})
+        source = _resolve_input_source(inputs)
+        if source["source"] == "files":
+            try:
+                validate_file_input_coordinates(inputs)
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+        resolved_sources.append(source)
 
     execution_cfg = plan.execution_cfg
     executor_name = execution_cfg.get("executor", "local")
@@ -645,6 +680,7 @@ def build_catalog(
 
     cluster = get_executor(execution_cfg)
     client = Client(cluster)
+    pending_cleanup = None
 
     try:
         expected_workers = _expected_worker_count(execution_cfg, cluster)
@@ -680,7 +716,9 @@ def build_catalog(
                         config=spec.config,
                         client=client,
                         input_source=input_source,
+                        working_dir=output_dir,
                     )
+                    pending_cleanup = prepared
                     logger.info(
                         "Prepared %d input files in %d partitions",
                         len(prepared.input_files),
@@ -703,6 +741,8 @@ def build_catalog(
                         client=client,
                         output_format=output_format,
                     )
+                    prepared.close()
+                    pending_cleanup = None
                     result = _normalize_written_path(tuple(written_paths))
                     if plan.is_batch:
                         results[label] = result
@@ -716,8 +756,15 @@ def build_catalog(
         logger.info("[5/5] Catalog build completed successfully")
         return results if plan.is_batch else single_result
     finally:
-        client.close()
-        cluster.close()
+        try:
+            client.close()
+        finally:
+            cluster.close()
+        if pending_cleanup is not None:
+            try:
+                pending_cleanup.close()
+            except OSError:
+                logger.exception("Could not clean up the intermediate HATS catalog")
 
 
 __all__ = [

@@ -100,6 +100,11 @@ current filesystem. The Python API retains `./data` as its fallback. Without
 Parquet. The CLI format override accepts `parquet` and `hats`; CSV and HDF5 remain
 available through `output.save_as` in the YAML.
 
+For file inputs, set `input.ra_col` and `input.dec_col` to the coordinate
+column names. The CLI checks these settings before starting Dask. File inputs
+are converted to HATS even when you omit the spatial filter or request a
+non-HATS output.
+
 Run `science-catalogs --help` for the complete command synopsis. Configuration is
 validated before execution, so unknown keys and scientifically inconsistent
 photometric transformations fail before catalog materialization begins.

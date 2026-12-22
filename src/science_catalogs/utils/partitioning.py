@@ -1,6 +1,7 @@
 """Partitioning and ordering helpers for Dask DataFrames."""
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,7 @@ def reorder_and_rechunk(
     output_cfg: dict[str, Any],
     *,
     partition_row_counts: list[int] | None = None,
+    before_compute: Callable[[], None] | None = None,
 ):
     """Sort and repartition a Dask dataframe according to output config."""
     has_target = output_cfg.get("target_rows_per_part") not in (None, False)
@@ -63,10 +65,15 @@ def reorder_and_rechunk(
             raise ValueError("partition_row_counts must match the number of Dask partitions")
         part_lengths = np.asarray(partition_row_counts, dtype=int)
     else:
+        if before_compute is not None:
+            before_compute()
         part_lengths = np.asarray(ddf_in.map_partitions(len).compute(), dtype=int)
     total_rows = int(part_lengths.sum())
+    if total_rows == 0:
+        return dd.from_pandas(ddf_in._meta, npartitions=1)
+
     target_rows = int(output_cfg.get("target_rows_per_part"))
-    n_parts = max(1, math.ceil(total_rows / target_rows))
+    n_parts = math.ceil(total_rows / target_rows)
 
     base = total_rows // n_parts
     remainder = total_rows % n_parts

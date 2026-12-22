@@ -53,6 +53,20 @@ columns. ``photometry`` contains scientific transformations. ``output`` and
        n_workers: 3
        threads_per_worker: 2
 
+Coordinate columns for file inputs
+----------------------------------------------------------------------------------------
+
+For Parquet, CSV, FITS, and supported HDF5 inputs, set ``input.ra_col`` and
+``input.dec_col`` to the column names containing the coordinates in degrees.
+File inputs are converted to HATS before processing. Both settings are
+required even when ``input.spatial_filter`` is omitted and when the output
+format is Parquet, CSV, or HDF5.
+
+The CLI checks the coordinate column names in the configuration for every
+file input before starting Dask. The conversion stage checks those names
+against the source data. For an existing HATS input, LSDB uses the spatial
+metadata already recorded in the catalog.
+
 Invalid values
 ----------------------------------------------------------------------------------------
 
