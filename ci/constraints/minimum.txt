@@ -1,6 +1,7 @@
 # Exercise the lower bounds declared for the core distributed and HATS stack.
 # Dependencies without a declared lower bound remain resolver-selected; this
 # file deliberately tests only the compatibility bounds promised by the project.
+numba==0.67.0
 dask==2025.3.0
 distributed==2025.3.0
 dask-jobqueue==0.9.0
