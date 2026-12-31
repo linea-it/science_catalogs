@@ -28,6 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
+    "numba>=0.67",
     "pandas",
     "pyyaml",
     "dask>=2025.3.0,<2025.13.0",
